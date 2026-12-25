@@ -103,6 +103,9 @@ static void pt_add(pt*r,const pt*a,const pt*b){
     fe_set(r->x,rx); fe_set(r->y,t); r->inf=0;
 }
 static void pt_neg(pt*r,const pt*a){ *r=*a; fe z={0,0,0,0}; fe_sub(r->y,z,a->y); }
+static int on_curve(const pt*Q){ /* y^2 == x^3 + 7 (mod p) */
+    fe l,r,t; fe_sqr(l,Q->y); fe_sqr(r,Q->x); fe_mul(r,r,Q->x);
+    fe seven={7,0,0,0}; fe_add(r,r,seven); (void)t; return fe_eq(l,r); }
 static void scalar_mul(pt*r,const sc k,const pt*Pin){
     pt R; R.inf=1; pt A=*Pin;
     for(int i=0;i<4;i++) for(int b=0;b<64;b++){ if((k[i]>>b)&1) pt_add(&R,&R,&A); pt_dbl(&A,&A); }
@@ -118,6 +121,7 @@ static void sc_addu(sc r,uint64_t v){ u128 c=(u128)r[0]+v; r[0]=(uint64_t)c; c>>
 static void sc_add(sc r,const sc a,const sc b){ u128 c=0; for(int i=0;i<4;i++){ c+=(u128)a[i]+b[i]; r[i]=(uint64_t)c; c>>=64; } }
 static void sc_sub(sc r,const sc a,const sc b){ u128 br=0; for(int i=0;i<4;i++){ u128 d=(u128)a[i]-b[i]-br; r[i]=(uint64_t)d; br=(d>>64)&1; } }
 static int  sc_bitlen(const sc a){ for(int i=255;i>=0;i--) if((a[i/64]>>(i%64))&1) return i+1; return 0; }
+static int  sc_cmp(const sc a,const sc b){ for(int i=3;i>=0;i--){ if(a[i]!=b[i]) return a[i]<b[i]?-1:1; } return 0; }
 static void rand_below_r(sc r,int wbits,unsigned*seed){ sc_zero(r); for(int i=0;i<wbits;i++) if(rand_r(seed)&1) r[i/64]|=1ULL<<(i%64); }
 static int  hex2sc(sc r,const char*h){ sc_zero(r); if(h[0]=='0'&&(h[1]=='x'||h[1]=='X')) h+=2;
     int n=(int)strlen(h); if(n>64) return 0;
@@ -145,16 +149,17 @@ static int selftest(void){
 
 /* ---- DP hash table (shared across threads) ---- */
 typedef struct { fe x; sc dist; uint8_t used, type; } entry;
-static entry *TBL; static uint64_t TMASK;
+static entry *TBL; static uint64_t TMASK; static uint64_t g_used=0;
 static void tbl_init(int bits){ uint64_t n=1ULL<<bits; TBL=calloc(n,sizeof(entry)); TMASK=n-1; }
 static int tbl_handle(const fe x,const sc dist,uint8_t type,sc ksol){
     uint64_t h=(x[0]*0x9E3779B97F4A7C15ULL ^ x[1]) & TMASK;
-    for(;;){ entry*e=&TBL[h];
-        if(!e->used){ fe_set(e->x,x); sc_set(e->dist,dist); e->used=1; e->type=type; return 0; }
+    for(int probes=0; ; probes++){ entry*e=&TBL[h];
+        if(!e->used){ fe_set(e->x,x); sc_set(e->dist,dist); e->used=1; e->type=type; g_used++; return 0; }
         if(fe_eq(e->x,x)){
             if(e->type!=type){ if(type==1) sc_sub(ksol,e->dist,dist); else sc_sub(ksol,dist,e->dist); return 1; }
             return 2;
         }
+        if(probes >= 4096) return 3;   /* table overloaded/full — bail instead of looping forever */
         h=(h+1)&TMASK;
     }
 }
@@ -167,6 +172,7 @@ static pt Qp;                 /* target shifted into [0,W): Q' = Q - a*G  */
 static pt *PT; static sc *D; static uint8_t *TY;
 static pthread_mutex_t MTX = PTHREAD_MUTEX_INITIALIZER;
 static volatile int g_solved = 0;
+static volatile int g_full = 0;
 static sc g_ksol;
 static uint64_t g_maxsteps;
 static _Atomic unsigned long long g_steps = 0;
@@ -183,7 +189,7 @@ static void* worker(void*p){
     targ*t=(targ*)p; int s=t->start, c=t->count; unsigned seed=t->seed;
     fe *den=malloc(sizeof(fe)*c), *pre=malloc(sizeof(fe)*c); int *ji=malloc(sizeof(int)*c);
     uint64_t local=0, lim=g_maxsteps;
-    while(!g_solved && local<lim){
+    while(!g_solved && !g_full && local<lim){
         for(int j=0;j<c;j++){ int i=s+j; int idx=(int)(PT[i].x[0]%JB); ji[j]=idx;
             fe_sub(den[j],Jp[idx].x,PT[i].x); if(fe_iszero(den[j])) den[j][0]=1; }
         fe acc={1,0,0,0};
@@ -199,8 +205,9 @@ static void* worker(void*p){
             sc_addu(D[i],jd[idx]);
             if((PT[i].x[0]&dpmask)==0){
                 pthread_mutex_lock(&MTX);
-                sc ksol; int r = g_solved ? -1 : tbl_handle(PT[i].x,D[i],TY[i],ksol);
+                sc ksol; int r = (g_solved||g_full) ? -1 : tbl_handle(PT[i].x,D[i],TY[i],ksol);
                 if(r==1){ sc_set(g_ksol,ksol); g_solved=1; }
+                else if(r==3){ g_full=1; }
                 pthread_mutex_unlock(&MTX);
                 if(r==2) reseed(i,&seed,local+i);
             }
@@ -229,7 +236,7 @@ static int solve(int K, int nthreads){
         else { int rnk=i/2; sc off; sc_zero(off); off[0]=(uint64_t)rnk*2+1;  /* wild near Q' */
             pt O; scalar_mul(&O,off,&G); pt_add(&PT[i],&Qp,&O); sc_set(D[i],off); TY[i]=1; }
     }
-    g_solved=0; g_steps=0;
+    g_solved=0; g_full=0; g_used=0; g_steps=0;
     pthread_t th[64]; targ ta[64]; if(nthreads>64)nthreads=64;
     int chunk=K/nthreads;
     for(int t=0;t<nthreads;t++){ ta[t].start=t*chunk; ta[t].count=(t==nthreads-1)?(K-t*chunk):chunk; ta[t].seed=0x1234u+t*2654435761u;
@@ -247,6 +254,8 @@ int main(int argc,char**argv){
         if(argc<6){ printf("usage: --pubkey <Qx> <Qy> <a> <b> [herd] [threads]\n"); return 1; }
         pt Q; sc aa,bb; Q.inf=0;
         if(!hex2sc(Q.x,argv[2])||!hex2sc(Q.y,argv[3])||!hex2sc(aa,argv[4])||!hex2sc(bb,argv[5])){ printf("bad hex\n"); return 1; }
+        if(!on_curve(&Q)){ printf("error: (Qx,Qy) is not a point on secp256k1 — check the public key\n"); return 1; }
+        if(sc_cmp(aa,bb)>=0){ printf("error: need a < b (lower bound must be below upper bound)\n"); return 1; }
         int K=(argc>=7)?atoi(argv[6]):1024, nth=(argc>=8)?atoi(argv[7]):2;
         sc W; sc_sub(W,bb,aa); Wbits=sc_bitlen(W);
         pt aG; scalar_mul(&aG,aa,&G); pt_neg(&aG,&aG); pt_add(&Qp,&Q,&aG);   /* Q' = Q - a*G */
@@ -259,7 +268,8 @@ int main(int argc,char**argv){
             pt chk; scalar_mul(&chk,kfull,&G); int good=fe_eq(chk.x,Q.x)&&fe_eq(chk.y,Q.y);
             print_sc("recovered k = ",kfull);
             printf("verify k*G==Q: %s   %.2fs  %.2f Msteps/s\n", good?"YES":"NO", dt, (double)g_steps/dt/1e6);
-        } else printf("NOT FOUND (%.2fs, %.2f Msteps/s) — widen budget or herd\n", dt, (double)g_steps/dt/1e6);
+        } else if(g_full) printf("stopped: distinguished-point table full — enlarge it (tbl_init bits) or raise dp bits (%.2fs)\n", dt);
+        else printf("NOT FOUND (%.2fs, %.2f Msteps/s) — widen budget or herd\n", dt, (double)g_steps/dt/1e6);
         return 0;
     }
 
@@ -282,6 +292,7 @@ int main(int argc,char**argv){
         printf("%d-bit  %s  steps=%llu herd=%d threads=%d %.2fs %.2f Msteps/s\n", bits, good?"VERIFIED":"MISMATCH",
             (unsigned long long)g_steps,K,nth,dt,(double)g_steps/dt/1e6);
         print_sc("  k    = ",kfull); if(!good) print_sc("  true = ",ktrue);
-    } else printf("%d-bit  NOT FOUND in %llu steps (%.2fs, %.2f Msteps/s)\n",bits,(unsigned long long)g_steps,dt,(double)g_steps/dt/1e6);
+    } else if(g_full) printf("%d-bit  stopped: DP table full — enlarge it or raise dp bits (%.2fs)\n",bits,dt);
+    else printf("%d-bit  NOT FOUND in %llu steps (%.2fs, %.2f Msteps/s)\n",bits,(unsigned long long)g_steps,dt,(double)g_steps/dt/1e6);
     return 0;
 }

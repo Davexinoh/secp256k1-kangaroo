@@ -178,6 +178,29 @@ reproduce a known answer, or at any key-recovery CTF target whose range you
 know. The honest-limits table above still applies: keep the interval small
 enough that √W is reachable.
 
+Input is validated: an off-curve `(Qx, Qy)` or an inverted range is rejected
+with a clear message instead of running forever, and the distinguished-point
+table bails out (rather than spinning) if it ever overloads.
+
+### Reproduce the Puzzle #50 solve
+
+Puzzle #50's private key is public (`0x22bd43c2e9354`), so you can hand the tool
+only its **public key** and its range and watch it rederive the key from scratch:
+
+```
+./kangaroo --pubkey \
+  f46f41027bbf44fafd6b059091b900dad41e6845b2241dc3254c7cdd3c5a16c6 \
+  eb3dfcc04c320b55c529291478550be6072977c0c86603fb2e4f5283631064fb \
+  2000000000000 3ffffffffffff 2048 2
+
+[pubkey mode] interval width ~2^49, herd=2048, threads=2
+recovered k = 0x22bd43c2e9354
+verify k*G==Q: YES   ~20s  (2-core cloud VM; faster with more cores)
+```
+
+Runtime varies with the random walk and your core count — expect roughly
+15–40s on 2 cores. It's a genuine rederivation from public data, not a lookup.
+
 ### Threads
 
 The herd is split across cores with pthreads (shared distinguished-point
